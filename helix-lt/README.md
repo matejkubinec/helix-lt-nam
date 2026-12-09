@@ -118,6 +118,8 @@ tell you where a failure is if the NAM build doesn't boot on yours.
 
 ## Before installing
 
+> **Want to test custom builds from RAM without flashing every time?** See [RAM_RUN_LT.md](RAM_RUN_LT.md) for the one-time minimal RAM-loader stub (`ramstub.py` + `tools/lt_ramrun.sh`).
+
 1. Back up presets and IRs in HX Edit.
 2. **Rehearse the recovery on stock firmware first:** hold footswitches 6 + 12 while powering on
    (update mode), then Line 6 Updater, Offline Mode, the stock file. It worked on the first LT; if it

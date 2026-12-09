@@ -4,7 +4,7 @@
 
 **helix-lt-nam** adds a Neural Amp Modeler (NAM) A2 Lite block to Line 6 Helix LT firmware 3.80.0. The block runs captures on the Helix LT's DSP. The project also includes **NAM Studio**, a local app for blending, chaining, refining and converting captures.
 
-[Установка и восстановление на русском](helix-lt/INSTALL_RU.md) · [Helix LT technical guide](helix-lt/README.md) · [NAM Studio](#nam-studio)
+[Установка и восстановление на русском](helix-lt/INSTALL_RU.md) · [Helix LT technical guide](helix-lt/README.md) · [Run from RAM](helix-lt/RAM_RUN_LT.md) · [NAM Studio](#nam-studio)
 
 ## Helix LT
 
@@ -34,6 +34,16 @@ Installing modified firmware is at your own risk.
 3. Install the generated `Helix_LT_v3.80.0_NAM2_PERSONAL.hxf` using the same update procedure. To recover from a boot failure, repeat step 2 with the stock file.
 
 For the optional test builds, cycle meter and diagnostic beep codes, see the [Helix LT technical guide](helix-lt/README.md). The [Russian guide](helix-lt/INSTALL_RU.md) covers the full build, install and recovery process.
+
+### Run from RAM (no repeated flashing)
+
+To test custom builds directly from SDRAM without flashing eMMC on every iteration, see [helix-lt/RAM_RUN_LT.md](helix-lt/RAM_RUN_LT.md). After a one-time minimal stub install (`Helix_LT_v3.80.0_RAMSTUB.hxf`), any custom `.hxf` (such as `CANARY`, `NAM2_PERSONAL`, or `NAM4_LAYERS`) runs from RAM via:
+
+```sh
+tools/lt_ramrun.sh helix-lt/build/Helix_LT_v3.80.0_NAM2_PERSONAL.hxf Helix_LT_v3.80.0_0x7d01f5efb.hxf
+```
+
+Turning the Helix LT off and on immediately reverts to the installed firmware with nothing written to flash. Hardware-verified on Helix LT 3.80.0 with both `CANARY` and `NAM2_PERSONAL`.
 
 ### Load a capture
 

@@ -48,7 +48,25 @@ __attribute__((section(".hdr"), used)) struct hdr rb_hdr = {
 
 int orig_read(uint8_t *buf, uint32_t sector, int count);
 int orig_write(const uint8_t *buf, uint32_t sector, int count);
-/* The originals begin: push.w {r4-r11, lr}; ldr r5, =card; ldr.w r3, [r5, #0x248]. */
+#ifdef TARGET_HELIX_LT
+/* Helix LT originals (0x1000504c / 0x10005194) begin (8 bytes):
+ *   push.w {r4-r11, lr}; ldr r4, =card; sub sp, #0x1c. */
+__asm__(
+    ".text\n .align 2\n .thumb\n"
+    ".global orig_read\n .thumb_func\n orig_read:\n"
+    "  push.w {r4, r5, r6, r7, r8, r9, r10, r11, lr}\n"
+    "  ldr r4, =rb_hdr\n ldr r12, [r4, #0x14]\n ldr r4, [r4, #0x10]\n"
+    "  sub sp, #0x1c\n"
+    "  bx r12\n"
+    ".global orig_write\n .thumb_func\n orig_write:\n"
+    "  push.w {r4, r5, r6, r7, r8, r9, r10, r11, lr}\n"
+    "  ldr r4, =rb_hdr\n ldr r12, [r4, #0x18]\n ldr r4, [r4, #0x10]\n"
+    "  sub sp, #0x1c\n"
+    "  bx r12\n"
+    ".ltorg\n");
+#else
+/* HX Stomp / XL originals begin (10 bytes):
+ *   push.w {r4-r11, lr}; ldr r5, =card; ldr.w r3, [r5, #0x248]. */
 __asm__(
     ".text\n .align 2\n .thumb\n"
     ".global orig_read\n .thumb_func\n orig_read:\n"
@@ -62,6 +80,7 @@ __asm__(
     "  ldr.w r3, [r5, #0x248]\n"
     "  bx r12\n"
     ".ltorg\n");
+#endif
 
 static uint32_t irq_off(void) {
     uint32_t m;

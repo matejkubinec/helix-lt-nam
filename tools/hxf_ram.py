@@ -40,11 +40,12 @@ sys.path.insert(0, TOOLS)
 
 SECTOR = 512
 VID, PID = 0x1209, 0x0001
-PRODUCTS = {0x0006: "HX Stomp", 0x000B: "HX Stomp XL"}   # .hxf HEAD word at 0x0A
+PRODUCTS = {0x0006: "HX Stomp", 0x000B: "HX Stomp XL", 0x0004: "Helix LT"}   # .hxf HEAD word at 0x0A
 
 # src/ramboot/ramboot.h (web/ramrun.js keeps a copy too: keep the three the same)
 RB_VERSION = 1
 RB_HOOK_BASE, RB_STAGE_BASE, RB_DESC, RB_FREE_END = 0x29000000, 0x29E00000, 0x29EFF000, 0x29F00000
+LT_HOOK_BASE, LT_STAGE_BASE, LT_DESC, LT_FREE_END = 0x29900000, 0x29D80000, 0x29DFF000, 0x29E00000
 REQ_INFO, REQ_ADDR, REQ_DATA, REQ_LEN, REQ_CRC, REQ_EMMC_CRC, REQ_GO, REQ_CMD = 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 2
 GO_KEY, CHUNK = 0x60B0, 4096
 DESC_MAGIC, MAX_COPIES = 0x47425852, 16
@@ -55,25 +56,73 @@ H_READ, H_WRITE, H_CARD, H_RCONT, H_WCONT, H_TABLE, H_MODE, H_PSLOTS, H_PDATA, H
     0x08, 0x0C, 0x10, 0x14, 0x18, 0x1C, 0x20, 0x24, 0x28, 0x2C)
 
 # The stock 3.80 applications, by the CRC of entry 0: their two eMMC functions and
-# the card struct their literal names (RAM_RUN.md). Each begins push.w {r4-r11, lr};
-# ldr r5, [pc, #512]; ldr.w r3, [r5, #0x248]. The XL's is the same code at other
-# addresses (found by matching the Stomp's bytes; not yet run on an XL).
+# the card struct their literal names (RAM_RUN.md, docs/research/HELIX_LT_RAMBOOT.md).
+# HX Stomp / XL begin: push.w {r4-r11, lr}; ldr r5, [pc, #512]; ldr.w r3, [r5, #0x248] (10 B).
+# Helix LT begins:     push.w {r4-r11, lr}; ldr r4, [pc, #0x134]; sub sp, #0x1c (8 B).
 APPS = {
     0x2B81E740: ("HX Stomp", {"read": (0x28da5354, 0x28da555c), "write": (0x28da5708, 0x28da5910)}, 0x281d0eac),
     0xF8CD14D3: ("HX Stomp XL", {"read": (0x28da82d4, 0x28da84dc), "write": (0x28da8688, 0x28da8890)}, 0x281d211c),
+    0x1F2F56E5: ("Helix LT", {"read": (0x1000504C, 0x10005188), "write": (0x10005194, 0x100052D0)}, 0x10080000),
 }
 PROLOGUE = bytes.fromhex("2de9f04f804dd5f84832")
+LT_PROLOGUE = bytes.fromhex("2de9f04f4d4c87b0")
 
 # The stock bootloader's check of entry 0 (0x14005d60, 0x140021d0)
 APP_MAGIC, APP_MAX = 0x230B0C5E, 0x400000
 ALLOWED = ((0x10000000, 0x10020000), (0x10080000, 0x10092000), (0x20000000, 0x20010000), (0x28000000, 0x29F00000))
 
-# Where each entry's payload starts on the eMMC, and where the next partition
-# begins (Line 6 Updater's partition table).
+# Where each entry's sub-header (PART_START) and payload (PAYLOAD) live on the eMMC.
 PART_START = (0x0, 0x8001, 0x8802, 0x8c03, 0x940c, 0x11005, 0x11406, 0x19407, 0x19c08,
               0x11f753, 0x120956, 0x1209f7, 0x120a98, 0x1a14da, 0x222856)
 PAYLOAD = tuple(s + 1 for s in PART_START)
 PART_END = PART_START[1:] + (None,)
+
+# Helix LT 16-entry partition table from Entry 0 @ 0x2811cce4: (part_start, payload_sec, sec_count).
+LT_PARTITIONS = (
+    (0x000000, 0x000001, 0x004001),
+    (0x004003, 0x004004, 0x004001),
+    (0x008006, 0x008007, 0x000400),
+    (0x008809, 0x00880A, 0x000080),
+    (0x00890C, 0x00890D, 0x000800),
+    (0x00910F, 0x009110, 0x007BF8),
+    (0x01CFBC, 0x01CFBD, 0x000020),
+    (0x01CFFD, 0x01CFFE, 0x000040),
+    (0x0130E8, 0x0130E9, 0x000080),
+    (0x01327B, 0x01327C, 0x006000),
+    (0x11F5C8, 0x11F5C9, 0x001202),
+    (0x12090C, 0x12090D, 0x080400),
+    (0x12086C, 0x12086D, 0x0000A0),
+    (0x1207CB, 0x1207CC, 0x0000A0),
+    (0x1A134D, 0x1A134E, 0x080400),
+    (0x2A3C06, 0x2A3C07, 0x113A00),
+)
+
+STOMP_PARTITIONS = tuple(
+    (PART_START[i], PAYLOAD[i], (PART_END[i] - PAYLOAD[i]) if PART_END[i] else None)
+    for i in range(len(PART_START))
+)
+
+PROFILES = {
+    "HX Stomp": {
+        "nentries": 15, "partitions": STOMP_PARTITIONS,
+        "layout": (RB_HOOK_BASE, RB_STAGE_BASE, RB_DESC, RB_FREE_END),
+        "hook_bin": "ramboot-hook.bin", "prologue": PROLOGUE, "cont_offset": 10,
+        "overlay_subheaders": False, "entry1_label": "the bootloader",
+    },
+    "HX Stomp XL": {
+        "nentries": 15, "partitions": STOMP_PARTITIONS,
+        "layout": (RB_HOOK_BASE, RB_STAGE_BASE, RB_DESC, RB_FREE_END),
+        "hook_bin": "ramboot-hook.bin", "prologue": PROLOGUE, "cont_offset": 10,
+        "overlay_subheaders": False, "entry1_label": "the bootloader",
+    },
+    "Helix LT": {
+        "nentries": 16, "partitions": LT_PARTITIONS,
+        "layout": (LT_HOOK_BASE, LT_STAGE_BASE, LT_DESC, LT_FREE_END),
+        "hook_bin": "ramboot-hook-lt.bin", "prologue": LT_PROLOGUE, "cont_offset": 8,
+        "overlay_subheaders": True, "entry1_label": "the fallback application copy",
+    },
+}
+KNOWN_LAYOUTS = {p["layout"] for p in PROFILES.values()}
 
 
 def fail(msg):
@@ -82,16 +131,18 @@ def fail(msg):
 
 # ------------------------------------------------------------------ firmware
 
-def load(path, stock=False):
-    """The entries of an .hxf or L6IA file, in the eMMC's (little-endian) form."""
+def load_archive(path, stock=False):
+    """The entries and little-endian sub-headers of an .hxf or L6IA file."""
     import hxf
     import l6ia
     raw = open(path, "rb").read()
+    expected_entries = None
     if raw[:4] == b"FORM":
         ch = {c: b for c, p, s, b in hxf._chunks(raw)}
         product = struct.unpack_from(">H", ch[b"HEAD"], 0x0A)[0]
         if product not in PRODUCTS:
-            fail(f"{path}: product {product:#06x} is neither the HX Stomp's nor the XL's")
+            fail(f"{path}: product {product:#06x} is not a supported unit ({', '.join(PRODUCTS.values())})")
+        expected_entries = PROFILES[PRODUCTS[product]]["nentries"]
         data = zlib.decompress(ch[b"data"])
     elif raw[:4] == b"L6IA":
         if stock:
@@ -100,9 +151,17 @@ def load(path, stock=False):
     else:
         fail(f"{path}: neither an .hxf nor an L6IA archive")
     ents = l6ia.parse(data)
-    if len(ents) != len(PART_START):
-        fail(f"{path}: {len(ents)} entries, the unit has {len(PART_START)}")
-    return [l6ia.swap32(data[e["payload_off"]: e["payload_off"] + e["payload_len"]]) for e in ents]
+    valid_counts = {expected_entries} if expected_entries is not None else {p["nentries"] for p in PROFILES.values()}
+    if len(ents) not in valid_counts:
+        fail(f"{path}: {len(ents)} entries, expected {' or '.join(str(n) for n in sorted(valid_counts))}")
+    payloads = [l6ia.swap32(data[e["payload_off"]: e["payload_off"] + e["payload_len"]]) for e in ents]
+    subs = [l6ia.swap32(e["sub"]) for e in ents]
+    return payloads, subs
+
+
+def load(path, stock=False):
+    """The entries of an .hxf or L6IA file, in the eMMC's (little-endian) form."""
+    return load_archive(path, stock=stock)[0]
 
 
 def app_of(e0):
@@ -152,7 +211,8 @@ def seg_patch(segs, addr, data):
     fail(f"{addr:#x}: not in the application")
 
 
-def overlay(stock, new):
+def overlay(stock, new, partitions=STOMP_PARTITIONS, stock_subs=None, new_subs=None,
+            overlay_subheaders=False, entry1_label="the bootloader"):
     """[(sector, data)] for every sector of entries 1.. that differs from stock,
     and a line per changed entry."""
     out, notes = [], []
@@ -161,16 +221,20 @@ def overlay(stock, new):
         if a == b:
             continue
         if i == 1:
-            fail("entry 1 (the bootloader) differs from stock: not something to run from RAM")
-        room = (PART_END[i] - PAYLOAD[i]) * SECTOR if PART_END[i] else None
+            fail(f"entry 1 ({entry1_label}) differs from stock: not something to run from RAM")
+        part_start, payload_sec, sec_count = partitions[i]
+        room = sec_count * SECTOR if sec_count is not None else None
         if room is not None and len(b) > room:
             fail(f"entry {i}: {len(b):#x} bytes, its partition holds {room:#x}")
         n = 0
+        if overlay_subheaders and stock_subs is not None and new_subs is not None and stock_subs[i] != new_subs[i]:
+            out.append((part_start, new_subs[i]))
+            n += 1
         for k in range(0, len(b), SECTOR):
             sb = b[k:k + SECTOR].ljust(SECTOR, b"\0")
             sa = a[k:k + SECTOR]
             if len(sa) < SECTOR or sa != sb:      # past stock's end the card holds nothing we know
-                out.append((PAYLOAD[i] + k // SECTOR, sb))
+                out.append((payload_sec + k // SECTOR, sb))
                 n += 1
         notes.append((i, len(a), len(b), n))
     return out, notes
@@ -189,16 +253,24 @@ def runs_of(sectors):
 def plan(firmware, stock_path, writes="ram", pool_sectors=4096, hook_bin=None):
     """Everything to load: regions [(addr, bytes, label)], the stock entries,
     the checks of the eMMC [(first sector, count, crc)] and a summary."""
-    stock, new = load(stock_path, stock=True), load(firmware)
+    stock, stock_subs = load_archive(stock_path, stock=True)
+    new, new_subs = load_archive(firmware)
+    if len(new) != len(stock):
+        fail(f"{firmware}: {len(new)} entries, stock has {len(stock)}")
     app = app_of(stock[0])
     if app is None:
         fail(f"{stock_path}: not a 3.80 application this tool knows (its hook addresses are 3.80's)")
     unit, emmc_funcs, card = app
+    prof = PROFILES[unit]
+    hook_base, stage_base, desc_addr, free_end = prof["layout"]
+    prologue, cont_offset = prof["prologue"], prof["cont_offset"]
+    partitions = prof["partitions"]
+
     segs, entry = app_segments(new[0])
-    if app_segments(stock[0])[0][-1][0] != segs[-1][0]:
+    if [a for a, _ in app_segments(stock[0])[0]] != [a for a, _ in segs]:
         fail(f"{firmware} is not built from the {unit}'s firmware given with --stock")
 
-    hook_bin = hook_bin or os.path.join(TOOLS, "ramboot", "ramboot-hook.bin")
+    hook_bin = hook_bin or os.path.join(TOOLS, "ramboot", prof["hook_bin"])
     if not os.path.exists(hook_bin):
         fail(f"{hook_bin} missing (make -C src/ramboot)")
     hook = bytearray(open(hook_bin, "rb").read())
@@ -207,14 +279,19 @@ def plan(firmware, stock_path, writes="ram", pool_sectors=4096, hook_bin=None):
 
     # the two jumps: ldr.w pc, [pc, #0] and the hook's address
     for name, (fn, lit) in emmc_funcs.items():
-        if seg_read(segs, fn, len(PROLOGUE)) != PROLOGUE or struct.unpack("<I", seg_read(segs, lit, 4))[0] != card:
+        if seg_read(segs, fn, len(prologue)) != prologue or struct.unpack("<I", seg_read(segs, lit, 4))[0] != card:
             fail(f"the application's {name}_blocks at {fn:#x} is not the one this tool knows")
         target = struct.unpack_from("<I", hook, H_READ if name == "read" else H_WRITE)[0]
+        if not (hook_base <= target < stage_base):
+            fail(f"{hook_bin}: {name}_hook {target:#x} is outside {unit}'s hook range {hook_base:#x}..{stage_base:#x}")
         seg_patch(segs, fn, bytes.fromhex("dff800f0") + struct.pack("<I", target))
 
-    sectors, notes = overlay(stock, new)
+    sectors, notes = overlay(
+        stock, new, partitions=partitions, stock_subs=stock_subs, new_subs=new_subs,
+        overlay_subheaders=prof["overlay_subheaders"], entry1_label=prof["entry1_label"],
+    )
     runs = runs_of(sectors)
-    table = RB_HOOK_BASE + ((len(hook) + 15) & ~15)
+    table = hook_base + ((len(hook) + 15) & ~15)
     data = (table + 4 + 12 * len(runs) + 15) & ~15
     blob = bytearray(struct.pack("<I", len(runs)))
     at = data
@@ -225,45 +302,48 @@ def plan(firmware, stock_path, writes="ram", pool_sectors=4096, hook_bin=None):
     pslots = (at + 15) & ~15
     pdata = (pslots + 4 * pool_sectors + SECTOR - 1) & ~(SECTOR - 1)
     end = pdata + SECTOR * pool_sectors
-    if end > RB_STAGE_BASE:
-        fail(f"overlay and pool end at {end:#x}, past {RB_STAGE_BASE:#x}: too much changed (or a smaller --pool)")
+    if end > stage_base:
+        fail(f"overlay and pool end at {end:#x}, past {stage_base:#x}: too much changed (or a smaller --pool)")
     struct.pack_into("<I", hook, H_CARD, card)
-    struct.pack_into("<2I", hook, H_RCONT, emmc_funcs["read"][0] + 10 + 1, emmc_funcs["write"][0] + 10 + 1)
+    struct.pack_into("<2I", hook, H_RCONT,
+                     emmc_funcs["read"][0] + cont_offset + 1,
+                     emmc_funcs["write"][0] + cont_offset + 1)
     struct.pack_into("<I", hook, H_TABLE, table)
     struct.pack_into("<I", hook, H_MODE, 0 if writes == "ram" else 1)
     struct.pack_into("<3I", hook, H_PSLOTS, pslots, pdata, pool_sectors)
-    hook_region = bytes(hook).ljust(table - RB_HOOK_BASE, b"\0") + bytes(blob)
-    hook_region = hook_region.ljust(pdata - RB_HOOK_BASE, b"\0")       # pool keys zero (pool data need not be sent)
+    hook_region = bytes(hook).ljust(table - hook_base, b"\0") + bytes(blob)
+    hook_region = hook_region.ljust(pdata - hook_base, b"\0")       # pool keys zero (pool data need not be sent)
 
     # SDRAM segments go straight to their place; SRAM ones are staged and copied at the jump
-    regions, copies, stage = [], [], RB_STAGE_BASE
+    regions, copies, stage = [], [], stage_base
     for a, b in segs:
         b = b + bytes(-len(b) % 4)
         if a >= 0x28000000:
-            if a < RB_FREE_END and a + len(b) > RB_HOOK_BASE:
+            if a < free_end and a + len(b) > hook_base:
                 fail(f"application segment {a:#x}+{len(b):#x} overlaps the free SDRAM this tool uses")
             regions.append((a, b, f"segment {a:#010x}"))
         else:
             regions.append((stage, b, f"segment {a:#010x} (staged)"))
             copies.append((a, stage, len(b)))
             stage = (stage + len(b) + 15) & ~15
-    if stage > RB_DESC or len(copies) > MAX_COPIES:
+    if stage > desc_addr or len(copies) > MAX_COPIES:
         fail("the SRAM segments do not fit the staging area")
     param = struct.unpack_from("<I", new[0], 0x18)[0]
     desc = struct.pack("<4I", DESC_MAGIC, entry, len(copies), param) + b"".join(struct.pack("<3I", *c) for c in copies)
-    regions.append((RB_HOOK_BASE, hook_region, "hook, overlay table and sectors"))
-    regions.append((RB_DESC, desc, "boot descriptor"))
+    regions.append((hook_base, hook_region, "hook, overlay table and sectors"))
+    regions.append((desc_addr, desc, "boot descriptor"))
 
     checks = []                                 # the sectors the overlay leaves to the card must be stock
     for i, la, lb, n in notes:
+        payload_sec = partitions[i][1]
         full = la // SECTOR
         for k in range(0, full, 2048):
             c = min(2048, full - k)
-            checks.append((PAYLOAD[i] + k, c, zlib.crc32(stock[i][k * SECTOR:(k + c) * SECTOR]), i))
+            checks.append((payload_sec + k, c, zlib.crc32(stock[i][k * SECTOR:(k + c) * SECTOR]), i))
     summary = {
         "entry": entry, "segments": [(a, len(b)) for a, b in segs], "changed": notes,
         "overlay_sectors": len(sectors), "runs": len(runs), "table": table, "pool": (pslots, pdata, pool_sectors),
-        "end": end, "writes": writes, "unit": unit,
+        "end": end, "writes": writes, "unit": unit, "layout": prof["layout"],
     }
     return regions, checks, summary
 
@@ -283,7 +363,7 @@ def describe(summary, checks):
 # ------------------------------------------------------------------ device
 
 class Loader:
-    def __init__(self, wait=10):
+    def __init__(self, wait=10, expected_layout=None):
         import usb.core
         end = time.time() + wait
         while True:
@@ -304,8 +384,9 @@ class Loader:
         f = struct.unpack_from("<12I", info, 4)
         self.info = dict(version=f[0], flags=f[1], core_mhz=f[2], emc_mhz=f[3], emmc_status=f[4],
                          emmc_sectors=f[5], sdram_bad_at=f[6], layout=f[7:11], chunk=f[11])
-        if f[0] != RB_VERSION or tuple(f[7:11]) != (RB_HOOK_BASE, RB_STAGE_BASE, RB_DESC, RB_FREE_END) or f[11] != CHUNK:
-            fail("the loader and this tool were built from different ramboot.h: load tools/ramboot/firmware-ramboot.dfu again")
+        valid_layouts = {tuple(expected_layout)} if expected_layout is not None else KNOWN_LAYOUTS
+        if f[0] != RB_VERSION or tuple(f[7:11]) not in valid_layouts or f[11] != CHUNK:
+            fail("the loader layout/version does not match this unit: load the matching RAM loader again")
 
     def out(self, req, arg=0, data=None, timeout=5000):
         self.dev.ctrl_transfer(0x40, req, arg & 0xFFFF, arg >> 16, data, timeout=timeout)
@@ -364,7 +445,7 @@ def cmd_plan(args):
 def cmd_run(args):
     regions, checks, summary = plan(args.firmware, args.stock, args.writes, args.pool)
     describe(summary, checks)
-    d = Loader()
+    d = Loader(expected_layout=summary["layout"])
     i = d.info
     if not i["flags"] & 1:
         fail(f"the loader's SDRAM test failed at {i['sdram_bad_at']:#x}")
@@ -399,7 +480,7 @@ def main():
     for name in ("plan", "run"):
         p = sub.add_parser(name)
         p.add_argument("firmware", help="the .hxf (or L6IA) to run")
-        p.add_argument("--stock", required=True, help="the stock 3.80 .hxf the unit holds (HX Stomp or HX Stomp XL)")
+        p.add_argument("--stock", required=True, help="the stock 3.80 .hxf the unit holds (HX Stomp, HX Stomp XL, or Helix LT)")
         p.add_argument("--writes", choices=("ram", "pass"), default="ram",
                        help="where the application's eMMC writes go (default: SDRAM only)")
         p.add_argument("--pool", type=int, default=4096, help="sectors of SDRAM for written sectors (default 4096)")
