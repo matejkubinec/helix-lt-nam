@@ -50,6 +50,28 @@ Quit HX Edit and Line 6 Updater, then run:
 tools/lt_ramrun.sh helix-lt/build/Helix_LT_v3.80.0_CANARY.hxf Helix_LT_v3.80.0_0x7d01f5efb.hxf
 ```
 
+`tools/lt_ramrun.sh` automatically passes `--keep-stub` (keeping the `cmd 11` trigger alive in SDRAM at `0x29DFE000`), caches the unpacked stock `.l6ia` in `/tmp` for fast reruns (~0.3 s planning), and auto-sizes the SDRAM write pool for large overlays — so you can run consecutive builds back-to-back without power-cycling.
+
+### Custom Boot Splash Screen & Text (`lt_splash.py`)
+
+Hardware-verified on Helix LT 3.80.0 (`800×350` row-major 16-bit RGB555 `HelixLT_Splash` in Entry 8/9 + customizable boot title/version text in Entry 0):
+
+```sh
+# Export the stock 800x350 splash PNG as a template:
+.venv/bin/python helix-lt/lt_splash.py export Helix_LT_v3.80.0_0x7d01f5efb.hxf splash_stock.png
+
+# Patch any PNG/JPEG/HEIC and/or boot text onto stock, CANARY, NAM2_PERSONAL, or NAM4_LAYERS:
+.venv/bin/python helix-lt/lt_splash.py patch helix-lt/build/Helix_LT_v3.80.0_NAM2_PERSONAL.hxf \
+  -o helix-lt/build/Helix_LT_NAM2_SPLASH.l6ia \
+  --image path/to/your_image.png --fit fill \
+  --title "NAM A2 Lite" --text "CustomOS  v3.80.0 RAM"
+
+# Boot immediately from RAM (no flashing!):
+tools/lt_ramrun.sh helix-lt/build/Helix_LT_NAM2_SPLASH.l6ia Helix_LT_v3.80.0_0x7d01f5efb.hxf
+```
+
+Outputting `.l6ia` skips zlib recompression (~0.5 s vs ~20 s) and is accepted directly by `tools/lt_ramrun.sh`. Use `.hxf` if you want a file for Line 6 Updater.
+
 Or run the steps individually:
 
 ```sh

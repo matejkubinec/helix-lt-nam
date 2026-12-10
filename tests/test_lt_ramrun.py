@@ -356,3 +356,90 @@ def test_lt_ram_trigger_dry_run():
     assert r.returncode == 0, r.stdout + r.stderr
     assert "EnterRamBoot (cmd 11)" in r.stdout
     assert "re-enumerates as 1209:0001" in r.stdout
+
+
+def test_lt_keep_stub_chainload_unicorn():
+    """Unicorn-emulate --keep-stub chainloading from a RAM-booted Helix LT image:
+    cmd 11 @ 0x2811a308 -> SDRAM trampoline @ 0x29dfe000 -> copies ramboot-lt-sram.bin
+    into 0x100112b0 (overwriting dirty SRAM0 tables like NAM2's) -> jumps to ramboot_lt_entry
+    -> sets PRIMASK=1, CONTROL=0, MSP=0x10020000, zeroes .bss, enters ramboot_lt_main."""
+    unicorn = pytest.importorskip("unicorn", reason="no unicorn")
+    from unicorn import arm_const as A
+
+    stock = lt_stock()
+    stub_bin = (ROOT / "tools/ramboot/ramboot-lt-sram.bin").read_bytes()
+
+    regions, _, summary = hxf_ram.plan(stock, stock, keep_stub=True)
+    assert summary["keep_stub"] is True
+    by_addr = {a: b for a, b, _ in regions}
+    assert hxf_ram.LT_CHAIN_BASE in by_addr
+    assert hxf_ram.LT_DESC in by_addr
+    # Confirm no overlap between staged regions, chainload slot, and boot descriptor
+    spans = sorted((a, a + len(b), lbl) for a, b, lbl in regions)
+    for (a1, e1, l1), (a2, e2, l2) in zip(spans, spans[1:]):
+        assert e1 <= a2, f"region overlap: {l1} ({a1:#x}..{e1:#x}) vs {l2} ({a2:#x}..{e2:#x})"
+
+    uc = unicorn.Uc(unicorn.UC_ARCH_ARM, unicorn.UC_MODE_THUMB | unicorn.UC_MODE_MCLASS)
+    uc.mem_map(0x10000000, 0x00020000)   # SRAM0 (dirty with simulated NAM2 tables)
+    uc.mem_map(0x28000000, 0x00160000)   # SDRAM seg2 (hooked cmd 11 @ 0x2811a308)
+    uc.mem_map(0x29D80000, 0x00080000)   # SDRAM staging + LT_CHAIN_BASE + LT_DESC
+
+    uc.mem_write(0x100112B0, b"\xDD" * 0x4000)  # dirty SRAM0 cave + .bss
+    uc.mem_write(0x28000000, by_addr[0x28000000])
+    uc.mem_write(hxf_ram.LT_CHAIN_BASE, by_addr[hxf_ram.LT_CHAIN_BASE])
+
+    entered_main = []
+
+    def stop_at_main(u, addr, size, data):
+        if 0x10011328 <= addr < 0x10012000:
+            entered_main.append(addr)
+            u.emu_stop()
+
+    uc.hook_add(unicorn.UC_HOOK_CODE, stop_at_main)
+    uc.reg_write(A.UC_ARM_REG_CONTROL, 2)
+    uc.reg_write(A.UC_ARM_REG_PSP, 0x2815F000)
+    uc.reg_write(A.UC_ARM_REG_MSP, 0x1001F000)
+    uc.reg_write(A.UC_ARM_REG_PRIMASK, 0)
+    uc.emu_start(hxf_ram.LT_CMD11_SITE | 1, 0x10012000, count=200_000)
+
+    assert len(entered_main) == 1, f"did not reach ramboot_lt_main: pc={uc.reg_read(A.UC_ARM_REG_PC):#x}"
+    assert bytes(uc.mem_read(hxf_ram.LT_STUB_SRAM_ADDR, len(stub_bin))) == stub_bin
+    assert uc.reg_read(A.UC_ARM_REG_PRIMASK) == 1
+    assert uc.reg_read(A.UC_ARM_REG_CONTROL) == 0
+    assert uc.reg_read(A.UC_ARM_REG_MSP) == 0x10020000
+    assert uc.reg_read(A.UC_ARM_REG_SP) == 0x10020000
+    assert bytes(uc.mem_read(0x10012000, 0x3000)) == b"\x00" * 0x3000
+
+
+def test_lt_splash_export_patch_and_plan(tmp_path):
+    """Export stock HelixLT_Splash (800x350 RGB555), patch picture + title + text,
+    verify L6IA checksums with l6ia_verify.py, and confirm hxf_ram.plan(--keep-stub)."""
+    import subprocess
+    stock = lt_stock()
+    png = tmp_path / "splash.png"
+    out_l6 = tmp_path / "splash_test.l6ia"
+
+    r1 = subprocess.run([sys.executable, str(ROOT / "helix-lt/lt_splash.py"),
+                         "export", stock, str(png)], capture_output=True, text=True)
+    assert r1.returncode == 0, r1.stdout + r1.stderr
+    assert png.stat().st_size > 10_000
+
+    # Patch using the exported PNG + custom title & text
+    r2 = subprocess.run([sys.executable, str(ROOT / "helix-lt/lt_splash.py"),
+                         "patch", stock, "-o", str(out_l6),
+                         "--image", str(png),
+                         "--title", "NAM A2 Lite",
+                         "--text", "CustomOS v3.80.0"], capture_output=True, text=True)
+    assert r2.returncode == 0, r2.stdout + r2.stderr
+
+    r3 = subprocess.run([sys.executable, str(ROOT / "tools/l6ia_verify.py"), str(out_l6)],
+                        capture_output=True, text=True)
+    assert r3.returncode == 0 and "ALL OK" in r3.stdout, r3.stdout + r3.stderr
+
+    regions, _, summary = hxf_ram.plan(str(out_l6), stock, pool_sectors=None, keep_stub=True)
+    assert summary["keep_stub"] is True
+    assert summary["unit"] == "Helix LT"
+    by_addr = {a: b for a, b, _ in regions}
+    seg2 = by_addr[0x28000000]
+    assert seg2[0x2811BA6C - 0x28000000: 0x2811BA6C - 0x28000000 + 12] == b"NAM A2 Lite\x00"
+    assert seg2[0x2811BD50 - 0x28000000: 0x2811BD50 - 0x28000000 + 17] == b"CustomOS v3.80.0\x00"

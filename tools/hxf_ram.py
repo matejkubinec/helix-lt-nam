@@ -32,6 +32,7 @@ import json
 import os
 import struct
 import sys
+import tempfile
 import time
 import zlib
 
@@ -46,6 +47,16 @@ PRODUCTS = {0x0006: "HX Stomp", 0x000B: "HX Stomp XL", 0x0004: "Helix LT"}   # .
 RB_VERSION = 1
 RB_HOOK_BASE, RB_STAGE_BASE, RB_DESC, RB_FREE_END = 0x29000000, 0x29E00000, 0x29EFF000, 0x29F00000
 LT_HOOK_BASE, LT_STAGE_BASE, LT_DESC, LT_FREE_END = 0x29900000, 0x29D80000, 0x29DFF000, 0x29E00000
+# Helix LT chainload slot (--keep-stub): 4 KiB at top of staging area right below LT_DESC.
+# Holds a 32-byte Thumb-2 copy-and-jump trampoline + header + ramboot-lt-sram.bin so the
+# RAM-booted firmware keeps cmd 11 alive and accepts another RAM run without power-cycling.
+LT_CHAIN_BASE = 0x29DFE000
+LT_STUB_SRAM_ADDR = 0x100112B0
+LT_CMD11_SITE = 0x2811A308
+LT_CMD11_STOCK = bytes.fromhex("40f24b6241466ff02c00")
+LT_CHAIN_TRAMP = bytes.fromhex(
+    "72b607a427cc002a05d051f8043b40f8043b043af7e7bff34f8fbff36f8f2847"
+)
 REQ_INFO, REQ_ADDR, REQ_DATA, REQ_LEN, REQ_CRC, REQ_EMMC_CRC, REQ_GO, REQ_CMD = 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 2
 GO_KEY, CHUNK = 0x60B0, 4096
 DESC_MAGIC, MAX_COPIES = 0x47425852, 16
@@ -131,6 +142,28 @@ def fail(msg):
 
 # ------------------------------------------------------------------ firmware
 
+def _cached_hxf_decompress(path, ch_data):
+    """Cache zlib-decompressed .hxf payload in temp dir keyed by file size & mtime."""
+    try:
+        st = os.stat(path)
+        name = os.path.basename(path).replace(os.sep, "_")
+        cache_path = os.path.join(
+            tempfile.gettempdir(), f"hxf_ram_cache_{name}_{st.st_size}_{st.st_mtime_ns}.l6ia"
+        )
+        if os.path.exists(cache_path):
+            cached = open(cache_path, "rb").read()
+            if cached[:4] == b"L6IA":
+                return cached
+        data = zlib.decompress(ch_data)
+        tmp = f"{cache_path}.{os.getpid()}.tmp"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, cache_path)
+        return data
+    except OSError:
+        return zlib.decompress(ch_data)
+
+
 def load_archive(path, stock=False):
     """The entries and little-endian sub-headers of an .hxf or L6IA file."""
     import hxf
@@ -143,7 +176,7 @@ def load_archive(path, stock=False):
         if product not in PRODUCTS:
             fail(f"{path}: product {product:#06x} is not a supported unit ({', '.join(PRODUCTS.values())})")
         expected_entries = PROFILES[PRODUCTS[product]]["nentries"]
-        data = zlib.decompress(ch[b"data"])
+        data = _cached_hxf_decompress(path, ch[b"data"]) if stock else zlib.decompress(ch[b"data"])
     elif raw[:4] == b"L6IA":
         if stock:
             fail(f"{path}: --stock must be the unit's stock .hxf (its HEAD names the product)")
@@ -250,7 +283,8 @@ def runs_of(sectors):
     return runs
 
 
-def plan(firmware, stock_path, writes="ram", pool_sectors=4096, hook_bin=None):
+def plan(firmware, stock_path, writes="ram", pool_sectors=4096, hook_bin=None,
+         keep_stub=False, stub_bin=None):
     """Everything to load: regions [(addr, bytes, label)], the stock entries,
     the checks of the eMMC [(first sector, count, crc)] and a summary."""
     stock, stock_subs = load_archive(stock_path, stock=True)
@@ -300,9 +334,13 @@ def plan(firmware, stock_path, writes="ram", pool_sectors=4096, hook_bin=None):
         at += len(d)
     blob = blob.ljust(data - table, b"\0") + b"".join(bytes(d) for _, d in runs)
     pslots = (at + 15) & ~15
+    auto_pool = pool_sectors is None
+    if auto_pool:
+        avail = max(0, stage_base - pslots - SECTOR)
+        pool_sectors = min(4096, avail // (SECTOR + 4))
     pdata = (pslots + 4 * pool_sectors + SECTOR - 1) & ~(SECTOR - 1)
     end = pdata + SECTOR * pool_sectors
-    if end > stage_base:
+    if end > stage_base or (auto_pool and pool_sectors < 256):
         fail(f"overlay and pool end at {end:#x}, past {stage_base:#x}: too much changed (or a smaller --pool)")
     struct.pack_into("<I", hook, H_CARD, card)
     struct.pack_into("<2I", hook, H_RCONT,
@@ -313,6 +351,29 @@ def plan(firmware, stock_path, writes="ram", pool_sectors=4096, hook_bin=None):
     struct.pack_into("<3I", hook, H_PSLOTS, pslots, pdata, pool_sectors)
     hook_region = bytes(hook).ljust(table - hook_base, b"\0") + bytes(blob)
     hook_region = hook_region.ljust(pdata - hook_base, b"\0")       # pool keys zero (pool data need not be sent)
+
+    # Optional Helix LT --keep-stub: hook cmd 11 in seg2 -> SDRAM chainload trampoline at
+    # LT_CHAIN_BASE (0x29DFE000) holding ramboot-lt-sram.bin so back-to-back RAM runs work
+    # without power-cycling or touching seg0's cave (works even with large seg0 NAM builds).
+    chain_region = None
+    stage_limit = desc_addr
+    if keep_stub:
+        if unit != "Helix LT":
+            fail(f"--keep-stub is only supported for Helix LT (not {unit})")
+        stub_path = stub_bin or os.path.join(TOOLS, "ramboot", "ramboot-lt-sram.bin")
+        if not os.path.exists(stub_path):
+            fail(f"{stub_path} missing (make -C src/ramboot)")
+        stub = open(stub_path, "rb").read()
+        if not stub or len(stub) % 4 != 0 or 0x40 + len(stub) > desc_addr - LT_CHAIN_BASE:
+            fail(f"{stub_path}: invalid size {len(stub)} B for chainload slot")
+        site_bytes = seg_read(segs, LT_CMD11_SITE, len(LT_CMD11_STOCK))
+        if site_bytes != LT_CMD11_STOCK and site_bytes[:4] != bytes.fromhex("dff800f0"):
+            fail(f"unexpected bytes at Helix LT cmd 11 site {LT_CMD11_SITE:#x}: {site_bytes.hex()}")
+        seg_patch(segs, LT_CMD11_SITE, bytes.fromhex("dff800f0") + struct.pack("<I", LT_CHAIN_BASE | 1))
+        hdr = struct.pack("<4I", LT_STUB_SRAM_ADDR, LT_CHAIN_BASE + 0x40, len(stub), LT_STUB_SRAM_ADDR | 1)
+        chain_blob = (LT_CHAIN_TRAMP + hdr).ljust(0x40, b"\x00") + stub
+        chain_region = (LT_CHAIN_BASE, chain_blob, "chainload RAM stub (cmd 11)")
+        stage_limit = LT_CHAIN_BASE
 
     # SDRAM segments go straight to their place; SRAM ones are staged and copied at the jump
     regions, copies, stage = [], [], stage_base
@@ -326,11 +387,13 @@ def plan(firmware, stock_path, writes="ram", pool_sectors=4096, hook_bin=None):
             regions.append((stage, b, f"segment {a:#010x} (staged)"))
             copies.append((a, stage, len(b)))
             stage = (stage + len(b) + 15) & ~15
-    if stage > desc_addr or len(copies) > MAX_COPIES:
+    if stage > stage_limit or len(copies) > MAX_COPIES:
         fail("the SRAM segments do not fit the staging area")
     param = struct.unpack_from("<I", new[0], 0x18)[0]
     desc = struct.pack("<4I", DESC_MAGIC, entry, len(copies), param) + b"".join(struct.pack("<3I", *c) for c in copies)
     regions.append((hook_base, hook_region, "hook, overlay table and sectors"))
+    if chain_region is not None:
+        regions.append(chain_region)
     regions.append((desc_addr, desc, "boot descriptor"))
 
     checks = []                                 # the sectors the overlay leaves to the card must be stock
@@ -343,7 +406,7 @@ def plan(firmware, stock_path, writes="ram", pool_sectors=4096, hook_bin=None):
     summary = {
         "entry": entry, "segments": [(a, len(b)) for a, b in segs], "changed": notes,
         "overlay_sectors": len(sectors), "runs": len(runs), "table": table, "pool": (pslots, pdata, pool_sectors),
-        "end": end, "writes": writes, "unit": unit, "layout": prof["layout"],
+        "end": end, "writes": writes, "unit": unit, "layout": prof["layout"], "keep_stub": keep_stub,
     }
     return regions, checks, summary
 
@@ -357,6 +420,9 @@ def describe(summary, checks):
         print("[+] no entry but the application differs from stock: no overlay")
     print(f"[+] overlay {summary['overlay_sectors']} sectors in {summary['runs']} runs at {summary['table']:#x}; "
           f"write pool {summary['pool'][2]} sectors; SDRAM used up to {summary['end']:#x}; writes: {summary['writes']}")
+    if summary.get("keep_stub"):
+        print(f"[+] chainload stub: cmd 11 -> {LT_CHAIN_BASE:#x} -> {LT_STUB_SRAM_ADDR:#x} "
+              f"(next RAM run needs no power-cycle)")
     print(f"[+] eMMC check: {sum(c for _, c, _, _ in checks)} stock sectors in {len(checks)} pieces")
 
 
@@ -421,13 +487,18 @@ class Loader:
 def cmd_info(args):
     d = Loader()
     i = d.info
+    if i["flags"] & 2:
+        emmc_msg = f"{i['emmc_sectors']} sectors"
+    elif i["emmc_status"] == 0xFFFFFFFF:
+        emmc_msg = "deferred to app"
+    else:
+        emmc_msg = f"not started (status {i['emmc_status']:#x})"
     print(f"RAM loader v{i['version']}: SDRAM {'ok' if i['flags'] & 1 else 'FAILED at %#x' % i['sdram_bad_at']}, "
-          f"core {i['core_mhz']} MHz, EMC {i['emc_mhz']} MHz; eMMC "
-          f"{'%d sectors' % i['emmc_sectors'] if i['flags'] & 2 else 'not started (status %#x)' % i['emmc_status']}")
+          f"core {i['core_mhz']} MHz, EMC {i['emc_mhz']} MHz; eMMC {emmc_msg}")
 
 
 def cmd_plan(args):
-    regions, checks, summary = plan(args.firmware, args.stock, args.writes, args.pool)
+    regions, checks, summary = plan(args.firmware, args.stock, args.writes, args.pool, keep_stub=args.keep_stub)
     describe(summary, checks)
     total = sum(len(b) for _, b, _ in regions)
     print(f"[+] {total / 1024:.0f} KiB to send in {len(regions)} regions")
@@ -443,7 +514,7 @@ def cmd_plan(args):
 
 
 def cmd_run(args):
-    regions, checks, summary = plan(args.firmware, args.stock, args.writes, args.pool)
+    regions, checks, summary = plan(args.firmware, args.stock, args.writes, args.pool, keep_stub=args.keep_stub)
     describe(summary, checks)
     d = Loader(expected_layout=summary["layout"])
     i = d.info
@@ -452,7 +523,10 @@ def cmd_run(args):
     print(f"[+] loader: core {i['core_mhz']} MHz, EMC {i['emc_mhz']} MHz")
     if checks and not args.no_emmc_check:
         if not i["flags"] & 2:
-            print(f"[!] the loader could not start the eMMC (status {i['emmc_status']:#x}): not checked")
+            if i["emmc_status"] == 0xFFFFFFFF:
+                print("[+] eMMC check deferred (LT RAM loader leaves eMMC cold-init to the booted app)")
+            else:
+                print(f"[!] the loader could not start the eMMC (status {i['emmc_status']:#x}): not checked")
             checks = []
         t0 = time.time()
         for n, (first, count, crc, entry) in enumerate(checks):
@@ -483,7 +557,10 @@ def main():
         p.add_argument("--stock", required=True, help="the stock 3.80 .hxf the unit holds (HX Stomp, HX Stomp XL, or Helix LT)")
         p.add_argument("--writes", choices=("ram", "pass"), default="ram",
                        help="where the application's eMMC writes go (default: SDRAM only)")
-        p.add_argument("--pool", type=int, default=4096, help="sectors of SDRAM for written sectors (default 4096)")
+        p.add_argument("--pool", type=int, default=None,
+                       help="sectors of SDRAM for written sectors (default: auto up to 4096)")
+        p.add_argument("--keep-stub", action="store_true",
+                       help="Helix LT: keep the cmd 11 RAM-boot stub alive in SDRAM so the next RAM run needs no power-cycle")
         if name == "plan":
             p.add_argument("--out", help="write the regions and plan.json here")
         else:

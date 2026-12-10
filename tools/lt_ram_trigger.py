@@ -125,7 +125,13 @@ def main():
             print("RAM loader 1209:0001 is already present on USB")
             return
 
-    link = LtDryLink(args.mtu) if args.dry_run else proto.UsbLink(args.pid, int(args.timeout * 1000), False)
+    try:
+        link = LtDryLink(args.mtu) if args.dry_run else proto.UsbLink(args.pid, int(args.timeout * 1000), False)
+    except Exception as e:
+        sys.exit(
+            f"error opening Helix LT (0e41:{args.pid:04x}): {e}\n"
+            "Hint: quit HX Edit and Line 6 Updater (Cmd+Q) and make sure the Helix LT is powered on and connected."
+        )
     try:
         run_trigger(link, args)
     except proto.ProtocolError as e:
