@@ -443,3 +443,275 @@ def test_lt_splash_export_patch_and_plan(tmp_path):
     seg2 = by_addr[0x28000000]
     assert seg2[0x2811BA6C - 0x28000000: 0x2811BA6C - 0x28000000 + 12] == b"NAM A2 Lite\x00"
     assert seg2[0x2811BD50 - 0x28000000: 0x2811BD50 - 0x28000000 + 17] == b"CustomOS v3.80.0\x00"
+
+
+def test_lt_dsp_meter_unicorn(tmp_path):
+    """Unicorn-emulate dsp-meter-lt.bin relocated at 0x1001ec50 (NAM2 seg0 cave):
+    verifies exact lock order (dsp_lock -> dsp_unlock -> widget_lock -> widget_unlock),
+    return value preservation, per-block % pills strictly inside 48x48 icons,
+    skipping empty (0x99) and hidden slots, and Path 1/2 color-coded totals."""
+    unicorn = pytest.importorskip("unicorn", reason="no unicorn")
+    from unicorn import arm_const as A
+    import subprocess
+
+    stock = lt_stock()
+    out_l6 = tmp_path / "dsp_meter_test.l6ia"
+    r = subprocess.run([sys.executable, str(ROOT / "helix-lt/lt_dsp_meter.py"),
+                        stock, "-o", str(out_l6)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    rv = subprocess.run([sys.executable, str(ROOT / "tools/l6ia_verify.py"), str(out_l6)],
+                        capture_output=True, text=True)
+    assert rv.returncode == 0 and "ALL OK" in rv.stdout, rv.stdout + rv.stderr
+
+    # Verify hxf_ram.plan(--keep-stub) accepts it
+    regions, _, summary = hxf_ram.plan(str(out_l6), stock, pool_sectors=None, keep_stub=True)
+    assert summary["keep_stub"] is True
+
+    meter_bin = (ROOT / "tools/ramboot/dsp-meter-lt.bin").read_bytes()
+    CAVE = 0x1001EC50  # simulate NAM2_PERSONAL relocated cave!
+
+    uc = unicorn.Uc(unicorn.UC_ARCH_ARM, unicorn.UC_MODE_THUMB | unicorn.UC_MODE_MCLASS)
+    uc.mem_map(0x10000000, 0x00020000)   # SRAM0 (meter_bin + stack)
+    uc.mem_map(0x28080000, 0x000D0000)   # stub hooks (0x2808cff8..0x28145000)
+    uc.mem_map(0x28400000, 0x00100000)   # mock DSP model, node table, nodes, view, DSP_MODEL_PTR
+
+    uc.mem_write(CAVE, meter_bin)
+
+    MODEL = 0x28410000
+    NODE_TAB = 0x28420000
+    NODES = 0x28430000
+    VIEW = 0x28440000
+    FB = 0x285ACCD8
+
+    # Point DSP_MODEL_PTR (0x284ee4e0) -> MODEL, and MODEL+0x5060 -> NODE_TAB
+    uc.mem_write(0x284EE4E0, struct.pack("<I", MODEL))
+    uc.mem_write(MODEL + 0x5060, struct.pack("<I", NODE_TAB))
+    # Default all 32 block handles to 0xFFFFFFFF (empty)
+    for idx in range(32):
+        uc.mem_write(MODEL + idx * 0x54 + 0x14, struct.pack("<I", 0xFFFFFFFF))
+
+    def add_block(path, slot, handle, cost, img_id=0x84, visible=1):
+        idx = path * 16 + slot
+        uc.mem_write(MODEL + idx * 0x54 + 0x14, struct.pack("<I", handle))
+        node_addr = NODES + handle * 0x80
+        uc.mem_write(NODE_TAB + handle * 4 + 0x24, struct.pack("<I", node_addr))
+        uc.mem_write(node_addr + 5, b"\x01")  # kind = 1 (block)
+        uc.mem_write(node_addr + 0x44, struct.pack("<I", cost))
+        w = VIEW + 0x64 + path * 0x4C0 + slot * 0x4C
+        x = 103 + (slot & 7) * 85
+        y = (90 if slot < 8 else 162) if path == 0 else (234 if slot < 8 else 306)
+        uc.mem_write(w + 0x04, struct.pack("<I", img_id))
+        uc.mem_write(w + 0x0C, struct.pack("<iiii", x, y, 48, 48))
+        uc.mem_write(w + 0x1C, bytes([4, visible]))  # anchor=4 (center), visible
+
+    # Path 1: NAM A2 Lite (3600 -> 36%), IR (250 -> 3%), Reverb (750 -> 8%) => sum = 47/75
+    add_block(0, 2, 1, 3600)
+    add_block(0, 3, 2, 250)
+    add_block(0, 5, 3, 750)
+    # Empty slot (img_id=0x99) and hidden slot (visible=0) that must be skipped!
+    add_block(0, 0, 4, 500, img_id=0x99, visible=1)
+    add_block(0, 8, 5, 900, img_id=0x84, visible=0)
+    # Path 2: Delay (1100 -> 11%) => sum = 11/75
+    add_block(1, 0, 6, 1100)
+
+    events = []
+    rects = []
+    STUBS = {
+        0x280D72E4: "stock_paint",
+        0x28144FD4: "dsp_lock",
+        0x28144FEC: "dsp_unlock",
+        0x2808EF1C: "widget_lock",
+        0x2808EF28: "widget_unlock",
+        0x2808CFF8: "fill_rect",
+    }
+    for addr in STUBS:
+        uc.mem_write(addr, bytes.fromhex("7047"))  # bx lr
+
+    def on_stub(u, addr, size, data):
+        name = STUBS.get(addr)
+        if not name:
+            return
+        if name == "stock_paint":
+            assert u.reg_read(A.UC_ARM_REG_R0) == FB
+            assert u.reg_read(A.UC_ARM_REG_R1) == VIEW
+            u.reg_write(A.UC_ARM_REG_R0, 0x1234)  # sentinel return value
+            events.append(name)
+        elif name == "fill_rect":
+            sp = u.reg_read(A.UC_ARM_REG_SP)
+            h, col, anc = struct.unpack("<iIi", bytes(u.mem_read(sp, 12)))
+            rects.append((
+                u.reg_read(A.UC_ARM_REG_R0),
+                u.reg_read(A.UC_ARM_REG_R1),
+                u.reg_read(A.UC_ARM_REG_R2),
+                u.reg_read(A.UC_ARM_REG_R3),
+                h, col, anc,
+            ))
+        else:
+            events.append(name)
+
+    uc.hook_add(unicorn.UC_HOOK_CODE, on_stub, begin=0x28080000, end=0x28150000)
+
+    STOP = 0x1001FFF0
+    uc.reg_write(A.UC_ARM_REG_R0, FB)
+    uc.reg_write(A.UC_ARM_REG_R1, VIEW)
+    uc.reg_write(A.UC_ARM_REG_SP, 0x1001FE00)
+    uc.reg_write(A.UC_ARM_REG_LR, STOP | 1)
+    uc.emu_start(CAVE | 1, STOP, count=200_000)
+
+    assert uc.reg_read(A.UC_ARM_REG_R0) == 0x1234
+    assert events == ["stock_paint", "dsp_lock", "dsp_unlock", "widget_lock", "widget_unlock"]
+    # Confirm 4 block pills (color 0x080808) + 2 total clear boxes (color 0x000000) + digits!
+    pills = [rc for rc in rects if rc[5] == 0x080808]
+    assert len(pills) == 4, f"expected 4 occupied visible block pills, got {len(pills)}"
+    # Verify every pill stays strictly inside its 48x48 icon rect and has anchor=0
+    expected_centers = [(103 + 2 * 85, 90), (103 + 3 * 85, 90), (103 + 5 * 85, 90), (103 + 0 * 85, 234)]
+    for (fb, x, y, w, h, col, anc), (cx, cy) in zip(pills, expected_centers):
+        assert fb == FB and anc == 0
+        assert cx - 24 <= x and x + w <= cx + 24
+        assert cy - 24 <= y and y + h <= cy + 24
+    # Confirm both Path 1 (y=54..68) and Path 2 (y=192..206) total boxes were cleared & drawn
+    clear_boxes = [rc for rc in rects if rc[5] == 0x000000]
+    assert [(rc[2], rc[4]) for rc in clear_boxes] == [(54, 14), (192, 14)]
+    # Path 1 sum = 36+3+8+5+9 = 61 -> amber 0xFFCC33! Path 2 sum = 11 -> light cyan 0xE8F4FF!
+    assert any(rc[5] == 0xFFCC33 and 56 <= rc[2] < 66 for rc in rects)
+    assert any(rc[5] == 0xE8F4FF and 194 <= rc[2] < 204 for rc in rects)
+
+
+def test_lt_metronome_sharc_sim():
+    """Assemble src/sharc/metronome_lt.asm and simulate 2+ seconds in ssim.py:
+    verify dead-PM bounds (<= 94 instrs @ 0x8ea00), register & MODE1 preservation,
+    sample-exact 120 BPM beat timing, beat-1 accent, uniform mode, and Dry Thru."""
+    sys.path.insert(0, str(ROOT / "tools" / "sharc"))
+    import numpy as np
+    import sasm
+    import ssim
+
+    asm_path = ROOT / "src" / "sharc" / "metronome_lt.asm"
+    secs, syms = sasm.assemble(asm_path.read_text(), asm_path.name)
+    assert len(secs) == 1 and secs[0].kind == "pm"
+    assert secs[0].addr == 0x08EA00
+    assert len(secs[0].words) <= 94
+
+    def f2u(x):
+        return struct.unpack("<I", struct.pack("<f", float(x)))[0]
+
+    def u2f(u):
+        return struct.unpack("<f", struct.pack("<I", u & 0xFFFFFFFF))[0]
+
+    def run(speed_hz, beats, tone, level, dry_thru, n_blocks, dry_val=0.0):
+        sim = ssim.Sim()
+        sim.strict_cbufen = True
+        sim.load(secs)
+        i0, inp, outp = 0x98000, 0x98100, 0x98120
+        for k in range(0x91):
+            sim.wr(i0 + k, 0)
+        sim.wr(i0 + 5, f2u(speed_hz))
+        sim.wr(i0 + 6, int(beats))
+        sim.wr(i0 + 7, f2u(tone))
+        sim.wr(i0 + 8, f2u(level))
+        sim.wr(i0 + 9, int(dry_thru))
+        for k in range(16):
+            sim.wr(inp + k, f2u(dry_val))
+        sim.set(0x10 + 0, i0)
+        sim.set(0x10 + 1, inp)
+        sim.set(0x10 + 2, outp)
+        sim.set(0x30 + 1, 16)         # nonzero L1 must be ignored via CBUFEN=0
+        sim.set(0x40 + 1, inp)
+        sim.set(0x70, 0x01200000)     # CBUFEN | PEYEN active on entry
+        for r in range(9):
+            sim.setR(r, 0xCAFE0000 + r)
+        buf = []
+        for blk in range(n_blocks):
+            sim.call(syms["METRONOME_ENTRY"])
+            if blk == 0:
+                assert sim.get(0x10 + 0) == i0
+                assert sim.get(0x10 + 1) == inp
+                assert sim.get(0x10 + 2) == outp
+                assert sim.get(0x70) == 0x01200000
+                for r in range(9):
+                    assert sim.R(r) == 0xCAFE0000 + r
+            for k in range(16):
+                buf.append(u2f(sim.rd(outp + k)))
+        return np.array(buf, dtype=np.float32)
+
+    # 120 BPM (2.0 Hz), 4/4, click only
+    y = run(2.0, 4, 0.5, 1.0, 0, n_blocks=6100)
+    beats = []
+    i = 0
+    while i < len(y):
+        if abs(y[i]) > 0.05:
+            win = y[i:i + 256]
+            pk = float(np.max(np.abs(win)))
+            zc = int(np.sum((win[:-1] <= 0) & (win[1:] > 0)))
+            beats.append((i, pk, zc * 48000.0 / 256.0))
+            i += 12000
+        else:
+            i += 1
+    assert len(beats) == 5
+    assert [b[0] for b in beats] == [0, 24000, 48000, 72000, 96000]
+    # Beat 1 & Beat 5 are accented (~1.5x pitch and louder than beats 2, 3, 4)
+    assert beats[0][1] > beats[1][1] * 1.25
+    assert beats[0][2] > beats[1][2] * 1.35
+    assert abs(beats[0][1] - beats[4][1]) < 0.01
+    assert abs(beats[1][1] - beats[2][1]) < 0.01
+
+    # Beats=1 (Off) produces uniform unaccented clicks
+    y_uni = run(2.0, 1, 0.5, 1.0, 0, n_blocks=1600)
+    pk1 = float(np.max(np.abs(y_uni[:256])))
+    pk2 = float(np.max(np.abs(y_uni[24000:24256])))
+    assert abs(pk1 - pk2) < 0.01
+
+    # Dry Thru = 1 vs 0
+    y_dry = run(2.0, 4, 0.5, 0.0, 1, n_blocks=8, dry_val=0.25)
+    assert np.allclose(y_dry, 0.25, atol=1e-6)
+    y_click_only = run(2.0, 4, 0.5, 0.0, 0, n_blocks=8, dry_val=0.25)
+    assert np.allclose(y_click_only, 0.0, atol=1e-6)
+
+
+def test_lt_metronome_patch_and_plan(tmp_path):
+    """Patch Metronome onto stock Helix LT 3.80.0 (and NAM2_CUSTOMOS if built),
+    verify all 16 L6IA checksums, model DB, and RAM-boot --keep-stub plan."""
+    import importlib.util
+    import subprocess
+    import patch_amp as pa
+
+    spec = importlib.util.spec_from_file_location("lt_metronome", ROOT / "helix-lt" / "lt_metronome.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    stock = lt_stock()
+    out_stock = tmp_path / "metro_stock.l6ia"
+    res = mod.patch_image(str(stock), str(out_stock))
+    assert res["e2"]["expanded_blob0"] is True
+    assert res["e4"]["model_id"] == 863
+    assert res["e0"]["preset_id"] == 380
+
+    vr = subprocess.run([sys.executable, str(ROOT / "tools" / "l6ia_verify.py"), str(out_stock)],
+                        capture_output=True, text=True)
+    assert vr.returncode == 0 and "ALL OK" in vr.stdout, vr.stdout + vr.stderr
+
+    regions, _, summary = hxf_ram.plan(out_stock, stock, keep_stub=True)
+    assert summary["keep_stub"] is True
+    assert summary["pool"][2] >= 512
+
+    customos = ROOT / "helix-lt" / "build" / "Helix_LT_v3.80.0_NAM2_CUSTOMOS.l6ia"
+    if customos.exists():
+        out_cos = tmp_path / "metro_customos.l6ia"
+        res2 = mod.patch_image(str(customos), str(out_cos))
+        assert res2["e2"]["expanded_blob0"] is False
+        assert res2["e4"]["model_id"] == 864
+        assert res2["e0"]["preset_id"] == 381
+        assert "in-place" in res2["e0"]["mode"]
+        vr2 = subprocess.run([sys.executable, str(ROOT / "tools" / "l6ia_verify.py"), str(out_cos)],
+                             capture_output=True, text=True)
+        assert vr2.returncode == 0 and "ALL OK" in vr2.stdout, vr2.stdout + vr2.stderr
+        # Confirm Blob 0 prefix (NAM DDR2 tables) untouched except [15, 16]
+        def _b0(p):
+            d, _ = pa.load_l6ia_from_any(str(p))
+            e5 = pa.get_entry_swapped(d, 5)
+            w = struct.unpack("<%dI" % (len(e5) // 4), e5)
+            return w[w[w[3] + 1]: w[w[3] + 1] + w[w[3]]]
+        b0_pre, b0_post = _b0(customos), _b0(out_cos)
+        assert [i for i in range(len(b0_pre)) if b0_pre[i] != b0_post[i]] == [0x0F, 0x10]
+        _, _, sum2 = hxf_ram.plan(out_cos, stock, pool_sectors=None, keep_stub=True)
+        assert sum2["keep_stub"] is True and sum2["pool"][2] >= 512

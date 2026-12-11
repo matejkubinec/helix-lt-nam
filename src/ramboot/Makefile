@@ -8,7 +8,7 @@ LDFLAGS = $(ARCH) -T lpc4350_ram.ld -nostartfiles --specs=nano.specs --specs=nos
 OUT     = ../../tools/ramboot
 B       = build
 
-all: $(OUT)/firmware-ramboot.dfu $(OUT)/ramboot-hook.bin $(OUT)/ramboot-hook-lt.bin $(OUT)/ramboot-lt-sram.bin
+all: $(OUT)/firmware-ramboot.dfu $(OUT)/ramboot-hook.bin $(OUT)/ramboot-hook-lt.bin $(OUT)/ramboot-lt-sram.bin $(OUT)/dsp-meter-lt.bin
 
 $(OUT)/firmware-ramboot.dfu: ramboot.c ramboot.h emmc.h sdram.h usb_mon.h startup.c dfu.c dfu.h lpc4350.h lpc4350_ram.ld mkbootimg.py
 	mkdir -p $(B) $(OUT)
@@ -33,6 +33,12 @@ $(OUT)/ramboot-lt-sram.bin: ramboot_lt_sram.c ramboot.h emmc.h usb_mon.h lpc4350
 	$(CROSS)gcc $(ARCH) -Os -ffreestanding -fno-builtin -Wall -Wextra -nostdlib -I. -T ramboot_lt_sram.ld \
 	    ramboot_lt_sram.c -o $(B)/ramboot-lt-sram.elf
 	$(CROSS)objcopy -O binary $(B)/ramboot-lt-sram.elf $@
+
+$(OUT)/dsp-meter-lt.bin: ../m4/dsp_meter_lt.c ../m4/dsp_meter_lt.ld
+	mkdir -p $(B) $(OUT)
+	$(CROSS)gcc $(ARCH) -Os -ffreestanding -fno-builtin -fPIC -Wall -Wextra -nostdlib -T ../m4/dsp_meter_lt.ld \
+	    ../m4/dsp_meter_lt.c -o $(B)/dsp-meter-lt.elf
+	$(CROSS)objcopy -O binary $(B)/dsp-meter-lt.elf $@
 
 clean:
 	rm -rf $(B)
